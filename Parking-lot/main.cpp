@@ -4,6 +4,9 @@
 #include <optional>
 #include <ctime>
 #include <unordered_map>
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
 using namespace std;
 
 
@@ -203,6 +206,7 @@ public:
 
         return nullopt;
     }
+    
 };
 class ParkingLot{
     private:
@@ -226,6 +230,15 @@ class ParkingLot{
         }
         return nullptr;
     }
+    bool isSpotAvailable(int floorId, int spotId) const {
+        for (const auto& floor : floors) {
+            if (floor.getFloorId() == floorId) {
+                const ParkingSpot* spot = floor.findSpot(spotId);
+                return spot && spot->getStatus() == SpotStatus::Available;
+            }
+        }
+        return false;
+    }
     optional<SpotAllocation> reserveSpot(VehicleType vehicleType) {
         return strategy.allocate(floors, vehicleType);
     }
@@ -245,6 +258,9 @@ class ParkingLot{
         }
         return false;
     }
+    ParkingLot() = default;
+    ParkingLot(const ParkingLot&) = delete;
+ParkingLot& operator=(const ParkingLot&) = delete;
 };
 class ParkingTicket{
     private:
@@ -338,59 +354,227 @@ class ParkingTicketManager{
         return false;
     }
 };
+struct SpotPricing {
+    int minimumCharge;
+    int hourlyRate;
+};
+class PricingStrategy {
+public:
+    virtual SpotPricing getPricing(SpotType spotType) const = 0;
+    virtual int calculateFee(
+    const ParkingTicket& ticket,
+    time_t exitTime ) const = 0;
+    virtual ~PricingStrategy() = default;
+};
+class FixedPricingStrategy : public PricingStrategy {
+public:
+    SpotPricing getPricing(SpotType spotType) const override {
+        switch (spotType) {
+            case SpotType::Bike:
+                return {20, 10};
+            case SpotType::Compact:
+                return {40, 20};
+            case SpotType::Large:
+                return {80, 40};
+            default:
+                return {0, 0};
+        }
+    }
+    int calculateFee(const ParkingTicket& ticket, time_t exitTime) const override {
+        // Implementation for calculating fee
+        time_t entryTime = ticket.getEntryTime();
+        double durationInHours = difftime(exitTime, entryTime) / 3600.0;
+        int hours = static_cast<int>(ceil(durationInHours));
+        int rate = ticket.getHourlyRate();
+        int minimumCharge = ticket.getMinimumCharge();
+        int fee = max(minimumCharge, hours * rate);
+        return fee;
+    }
+};
+
+//payment
+class PaymentMethod {
+public:
+    virtual bool pay(double amount) = 0;
+    virtual ~PaymentMethod() = default;
+};
+
+class CashPayment : public PaymentMethod {
+public:
+    bool pay(double amount) override{
+        cout << "Processing cash payment of amount: " << amount << endl;
+        return true;
+    };
+};
+
+class CardPayment : public PaymentMethod {
+    private:
+    string cardNumber;
+public:
+    CardPayment(const string& number) : cardNumber(number) {}
+    bool pay(double amount) override{
+        cout << "Processing card payment of amount: " << amount << endl;
+        return true;
+    };
+};
+
+class UPIPayment : public PaymentMethod {
+    private:
+    string upiId;
+public:
+    UPIPayment(const string& id) : upiId(id) {}
+    bool pay(double amount) override{
+        cout << "Processing UPI payment of amount: " << amount << endl;
+        return true;
+    };
+};
+enum class PaymentStatus {
+    Pending,
+    Success,
+    Failed
+};
+
+struct PaymentTransaction {
+    int transactionId;
+    int ticketId;
+    double amount;
+    PaymentStatus status;
+};
+class PaymentProcessor {
+    private:
+    unordered_map<int, PaymentTransaction> transactions;
+    int nextTransactionId = 1;
+    public:
+    const PaymentTransaction* getSuccessfulTransaction(int ticketId) const{
+        for (const auto& [id, transaction] : transactions) {
+            if (transaction.ticketId == ticketId && transaction.status == PaymentStatus::Success) {
+                return &transaction;
+            }
+        }
+        return nullptr;
+    };
+    PaymentTransaction processPayment(int ticketId, double amount, PaymentMethod& method) {
+        if (amount <= 0) {
+            throw invalid_argument("Amount must be greater than zero.");
+        }
+        if (const auto* successfulTransaction = getSuccessfulTransaction(ticketId)) {
+            return *successfulTransaction;
+        }
+        int transactionId = nextTransactionId++;
+        PaymentStatus status = method.pay(amount) ? PaymentStatus::Success : PaymentStatus::Failed;
+
+        PaymentTransaction transaction{transactionId, ticketId, amount, status};
+        transactions.emplace(transactionId, transaction);
+
+        return transaction;
+    }
+};
 class ParkingSystem{
     private:
     ParkingLot parkingLot;
     ParkingTicketManager ticketManager;
+    PricingStrategy& pricingStrategy;
+    PaymentProcessor paymentProcessor;
     public:
-    ParkingLot& getParkingLot() {
-        return parkingLot;
-    }
-    ParkingTicketManager& getTicketManager() {
-        return ticketManager;
-    }
+    ParkingSystem(PricingStrategy& strategy) : pricingStrategy(strategy) {}
+    bool addFloor(const Floor& floor) {
+    return parkingLot.addFloor(floor);
+}
     const ParkingTicket* parkVehicle(const Vehicle& vehicle) {
         auto allocation = parkingLot.reserveSpot(vehicle.getType());
         if (!allocation) {
             cout << "No available spot for vehicle type: " << static_cast<int>(vehicle.getType()) << endl;
             return nullptr;
         }
-        int minimumCharge;
-        if (allocation->spotType == SpotType::Bike) {
-            minimumCharge = 2;
-        } else if (allocation->spotType == SpotType::Compact) {
-            minimumCharge = 5;
-        } else {
-            minimumCharge = 10;
-        }
-        int hourlyRate ;
-        if (allocation->spotType == SpotType::Bike) {
-            hourlyRate = 1;
-        } else if (allocation->spotType == SpotType::Compact) {
-            hourlyRate = 3;
-        } else {
-            hourlyRate = 5;
-        }
+        SpotPricing pricing = pricingStrategy.getPricing(allocation->spotType);
+
         time_t entryTime = time(nullptr);
         const ParkingTicket* ticket = ticketManager.createTicket(
             allocation->floorId,
             allocation->spotId,
             allocation->spotType,
             entryTime,
-            hourlyRate, 
-            minimumCharge,
+            pricing.hourlyRate,
+            pricing.minimumCharge,
             vehicle.getLicensePlate()
         );
 
         if (ticket) {
             cout << "Vehicle parked. Ticket ID: " << ticket->getTicketId() << endl;
-            parkingLot.occupySpot(allocation->floorId, allocation->spotId);
-            return ticket;
+            if (parkingLot.occupySpot(allocation->floorId, allocation->spotId)) {
+                return ticket;
+            } else {
+                cout << "Failed to occupy parking spot." << endl;
+                ticketManager.closeTicket(ticket->getTicketId());
+                parkingLot.freeSpot(allocation->floorId, allocation->spotId);
+                return nullptr;
+            }
         } else {
             cout << "Failed to create parking ticket." << endl;
             parkingLot.freeSpot(allocation->floorId, allocation->spotId);
             return nullptr;
         }
     }
+    bool exitVehicle(int ticketId, PaymentMethod& paymentMethod) {
 
+    const ParkingTicket* ticket = ticketManager.getTicket(ticketId);
+
+    if (!ticket || ticket->getStatus() == TicketStatus::Closed) {
+        cout << "Invalid or already closed ticket." << endl;
+        return false;
+    }
+
+    time_t exitTime = time(nullptr);
+    int fee = pricingStrategy.calculateFee(*ticket, exitTime);
+
+    PaymentTransaction transaction =
+        paymentProcessor.processPayment(ticketId, fee, paymentMethod);
+
+    if (transaction.status != PaymentStatus::Success) {
+        cout << "Payment failed. Please try again." << endl;
+        return false;
+    }
+
+    cout << "Payment successful. Amount paid: ₹"
+         << transaction.amount << endl;
+
+    bool released = parkingLot.freeSpot(
+        ticket->getFloorId(), ticket->getSpotId()
+    );
+
+    if (!released &&
+        !parkingLot.isSpotAvailable(ticket->getFloorId(), ticket->getSpotId())) {
+        cout << "Failed to free parking spot." << endl;
+        return false;
+    }
+
+    if (!ticketManager.closeTicket(ticketId)) {
+        cout << "Failed to close ticket." << endl;
+        return false;
+    }
+
+    cout << "Ticket closed and spot freed." << endl;
+    return true;
+}
 };
+
+
+int main() {
+    FixedPricingStrategy pricingStrategy;
+    ParkingSystem parkingSystem(pricingStrategy);
+
+    Floor floor1(1);
+
+    floor1.addSpot(ParkingSpot(SpotType::Bike, 101));
+    floor1.addSpot(ParkingSpot(SpotType::Compact, 102));
+    floor1.addSpot(ParkingSpot(SpotType::Large, 103));
+
+    parkingSystem.addFloor(floor1);
+    parkingSystem.parkVehicle(Vehicle(VehicleType::Car, "ABC123"));
+    parkingSystem.parkVehicle(Vehicle(VehicleType::Bike, "XYZ789"));
+
+    CashPayment cashPayment;
+    parkingSystem.exitVehicle(1, cashPayment);
+
+    return 0;
+}
